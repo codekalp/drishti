@@ -1,0 +1,225 @@
+# ─────────────────────────────────────────────────────────────────────────────
+#  drishti — full stack
+#
+#  UI endpoints:
+#    drishti    →  http://192.168.1.200:5000   (AI chat)
+#    Langfuse   →  http://192.168.1.200:4000   (LLM observability)
+#    kubectl-mcp MCP →  http://192.168.1.200:8081   (MCP endpoint, all clusters)
+#
+#  Adding a new cluster:
+#    1. Copy the cluster's kubeconfig to  clusters/<name>.yaml
+#    2. Run:  docker compose restart kubectl-mcp drishti
+#    The new cluster appears automatically in the UI dropdown. No other changes needed.
+#
+#  Containers:
+#    kubectl-mcp      single kubectl MCP server — serves ALL clusters via kubeconfig contexts
+#    drishti          AI agent + chat UI
+#    langfuse-web     observability UI
+#    langfuse-worker  async trace processor
+#    postgres         Langfuse metadata store
+#    clickhouse       Langfuse trace/event store (columnar DB)
+#    redis            Langfuse job queue
+#    minio            Langfuse object store (S3-compatible, for large trace payloads)
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── 1. kubectl-mcp ───────────────────────────────────────────────────────
+  # One MCP server handles ALL clusters.
+  #
+  # At startup the entrypoint script scans clusters/*.yaml, renames every
+  # context to the filename stem, merges them into a single kubeconfig, and
+  # starts the MCP server pointing at that merged file.
+  #
+  # The agent selects a cluster by passing context=<name> to every tool call.
+  # Adding a cluster = drop a new .yaml into clusters/ and restart this service.
+  kubectl-mcp:
+    image: ghcr.io/rohitg00/kubectl-mcp-server:latest
+    restart: always
+    entrypoint:
+      - sh
+      - -c
+      - "pip install pyyaml -q && python3 /scripts/merge-kubeconfigs.py && KUBECONFIG=/tmp/merged-kubeconfig.yaml kubectl-mcp-serve serve --transport streamable-http --host 0.0.0.0 --port 8080 --read-only"
+    ports:
+      - "0.0.0.0:8081:8080"
+    volumes:
+      # All kubeconfig files — one per cluster.  Each filename stem becomes a context name.
+      - ./clusters:/clusters:ro
+      - ./scripts:/scripts:ro
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import socket; socket.create_connection(('localhost', 8080), 3)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── 2. drishti ────────────────────────────────────────────────────────────
+  # The AI agent.  Builds from the local Dockerfile.
+  # Talks to kubectl-mcp (above) and DeepSeek (external API).
+  drishti:
+    build: .
+    restart: always
+    ports:
+      - "0.0.0.0:5000:8000"
+    env_file:
+      - .env
+    environment:
+      LANGFUSE_BASE_URL: http://langfuse-web:3000        # internal Docker DNS
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+    volumes:
+      # Mount clusters/ so drishti can discover cluster names from filenames.
+      - ./clusters:/app/clusters:ro
+    depends_on:
+      kubectl-mcp:
+        condition: service_healthy
+      langfuse-web:
+        condition: service_started
+
+  # ── 3. Langfuse ───────────────────────────────────────────────────────────
+  # Observability — shows every LLM call, tool call, token count, and latency.
+  # First-time setup: open http://192.168.1.200:4000 → register → create project.
+  langfuse-web:
+    image: langfuse/langfuse:3
+    restart: always
+    ports:
+      - "0.0.0.0:4000:3000"
+    depends_on:
+      postgres:   { condition: service_healthy }
+      redis:      { condition: service_healthy }
+      clickhouse: { condition: service_healthy }
+      minio:      { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/langfuse
+      NEXTAUTH_URL: http://192.168.1.200:4000
+      NEXTAUTH_SECRET: drishti-secret
+      SALT: drishti-salt
+      ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000001"
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_AUTH: redispass
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+      # MinIO (S3-compatible) — stores large trace payloads and media uploads
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+      LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+      LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://192.168.1.200:9091
+      LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+      LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3
+    restart: always
+    depends_on:
+      postgres:   { condition: service_healthy }
+      redis:      { condition: service_healthy }
+      clickhouse: { condition: service_healthy }
+      minio:      { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/langfuse
+      SALT: drishti-salt
+      ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000001"
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_AUTH: redispass
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+      LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+      LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://192.168.1.200:9091
+      LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+      LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+
+  # ── Langfuse storage backends ──────────────────────────────────────────────
+  # These are standard infrastructure components; you don't need to modify them.
+
+  postgres:
+    image: postgres:17
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: langfuse
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      retries: 10
+
+  clickhouse:
+    image: clickhouse/clickhouse-server
+    restart: always
+    user: "101:101"
+    environment:
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - clickhouse_logs:/var/log/clickhouse-server
+      # keeper.xml enables the built-in ZooKeeper replacement (Keeper) so
+      # Langfuse's ON CLUSTER migrations work on a single-node ClickHouse.
+      - ./config/clickhouse/config.d/keeper.xml:/etc/clickhouse-server/config.d/keeper.xml:ro
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    restart: always
+    command: --requirepass redispass --maxmemory-policy noeviction
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "redispass", "ping"]
+      interval: 3s
+      retries: 10
+
+  # MinIO is an S3-compatible object store used by Langfuse to store trace
+  # event payloads and media uploads that are too large for ClickHouse rows.
+  # Without it, Langfuse's worker crashes on startup.
+  minio:
+    image: cgr.dev/chainguard/minio
+    restart: always
+    entrypoint: sh
+    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: miniosecret
+    ports:
+      - "0.0.0.0:9091:9000"    # exposed so Langfuse web can generate pre-signed media URLs
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      retries: 5
+
+volumes:
+  postgres_data:
+  clickhouse_data:
+  clickhouse_logs:
+  minio_data:
+  redis_data:

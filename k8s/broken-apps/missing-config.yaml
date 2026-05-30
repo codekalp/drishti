@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: missing-config
+  namespace: broken-apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: missing-config
+  template:
+    metadata:
+      labels:
+        app: missing-config
+    spec:
+      containers:
+      - name: app
+        image: busybox:1.36
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          echo "Starting app..."
+          if [ -z "$DATABASE_URL" ]; then
+            echo "FATAL: DATABASE_URL is not set. Cannot start." >&2
+            exit 1
+          fi
+          echo "Running."
+        resources:
+          limits:
+            cpu: 100m
+            memory: 32Mi

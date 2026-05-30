@@ -1,0 +1,22 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bad-image
+  namespace: broken-apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bad-image
+  template:
+    metadata:
+      labels:
+        app: bad-image
+    spec:
+      containers:
+      - name: app
+        image: myregistry.io/nonexistent-app:v99.0.0
+        resources:
+          limits:
+            cpu: 100m
+            memory: 64Mi

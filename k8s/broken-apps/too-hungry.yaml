@@ -1,0 +1,25 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: too-hungry
+  namespace: broken-apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: too-hungry
+  template:
+    metadata:
+      labels:
+        app: too-hungry
+    spec:
+      containers:
+      - name: app
+        image: nginx:alpine
+        resources:
+          requests:
+            cpu: 1m
+            memory: 999Gi  # no node will ever satisfy this request
+          limits:
+            cpu: 100m
+            memory: 999Gi

@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: Config
+clusters:
+- cluster:
+    server: https://<your-cluster-api-server>:6443
+    # Use either certificate-authority-data (base64-encoded CA cert) or
+    # insecure-skip-tls-verify: true for self-signed certs (e.g. k3s/kind).
+    certificate-authority-data: <base64-encoded-ca-cert>
+    # insecure-skip-tls-verify: true
+  name: my-cluster
+
+contexts:
+- context:
+    cluster: my-cluster
+    user: my-user
+    # namespace: default     # optional — omit to default to "default"
+  name: my-cluster
+
+current-context: my-cluster
+
+users:
+- name: my-user
+  user:
+    # Option A — client certificate (k3s default)
+    client-certificate-data: <base64-encoded-client-cert>
+    client-key-data: <base64-encoded-client-key>
+    # Option B — bearer token (service account / EKS / GKE)
+    # token: <your-token>

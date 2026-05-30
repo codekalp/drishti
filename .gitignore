@@ -1,0 +1,39 @@
+# ── Secrets & credentials ─────────────────────────────────────────────────────
+.env
+*.key
+*.pem
+*.p12
+*.pfx
+
+# ── Kubeconfigs (contain cluster credentials) ─────────────────────────────────
+clusters/
+!clusters/example.yaml
+kubeconfig
+kubeconfig.yaml
+*.kubeconfig
+
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+
+# ── Docker volumes / local data ───────────────────────────────────────────────
+postgres_data/
+clickhouse_data/
+minio_data/
+redis_data/
+
+# ── OS / editor ───────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
